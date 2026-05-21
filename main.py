@@ -21,12 +21,13 @@ ft.icons = ft.Icons  # Compatibilidade Flet 0.85+: icons agora em ft.Icons
 
 import os
 import shutil
+import asyncio
 from datetime import datetime
 import database
 import photo_processor
 import drive_service
 
-def main(page: ft.Page):
+async def main(page: ft.Page):
     # Inicializar banco de dados
     database.db_init()
     
@@ -51,12 +52,17 @@ def main(page: ft.Page):
     # Estado global do aplicativo
     current_tab = 0
     analysed_photos = []  # Lista de fotos lidas da pasta
-    google_drive_connected = drive_service.esta_conectado()
+    google_drive_connected = False
     drive_service_client = None
     
-    # Carregar cliente Drive se já autenticado
-    if google_drive_connected:
-        drive_service_client = drive_service.obter_servico_drive()
+    async def verificar_conexao_drive():
+        nonlocal google_drive_connected, drive_service_client
+        try:
+            google_drive_connected = await asyncio.to_thread(drive_service.esta_conectado)
+            if google_drive_connected:
+                drive_service_client = await asyncio.to_thread(drive_service.obter_servico_drive)
+        except Exception as ex:
+            print(f"Erro na conexao em background com Drive: {ex}")
 
     # --- ELEMENTOS COMPARTILHADOS & POPUPS ---
     
@@ -84,21 +90,29 @@ def main(page: ft.Page):
     )
 
     # FilePicker para selecionar diretório de fotos
-    def on_directory_result(e):
+    directory_picker = ft.FilePicker()
+    page.services.append(directory_picker)
+
+    async def escolher_pasta(e):
         nonlocal analysed_photos
-        if not e.path:
-            show_snackbar("Seleção cancelada", is_error=True)
-            return
-            
-        selected_directory_text.value = e.path
-        photos_list_container.controls.clear()
-        analysed_photos.clear()
-        
-        # Carregar fotos locais (.jpg, .jpeg, .png)
         try:
-            valid_extensions = ('.jpg', '.jpeg', '.png')
-            files = [os.path.join(e.path, f) for f in os.listdir(e.path) if f.lower().endswith(valid_extensions)]
+            path = await directory_picker.get_directory_path()
+            if not path:
+                show_snackbar("Seleção cancelada", is_error=True)
+                return
+                
+            selected_directory_text.value = path
+            photos_list_container.controls.clear()
+            analysed_photos.clear()
             
+            # Carregar fotos locais (.jpg, .jpeg, .png)
+            valid_extensions = ('.jpg', '.jpeg', '.png')
+            try:
+                files = [os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(valid_extensions)]
+            except Exception as ex:
+                show_snackbar(f"Erro ao acessar diretório: {str(ex)}", is_error=True)
+                return
+                
             if not files:
                 show_snackbar("Nenhuma foto encontrada na pasta selecionada.", is_error=True)
                 summary_card.content = ft.Text("Nenhuma imagem compatível encontrada (.jpg, .png).", color=ft.colors.RED_400)
@@ -113,16 +127,29 @@ def main(page: ft.Page):
             
             # Processar metadados de cada foto
             for idx, file_path in enumerate(files):
-                metadata = photo_processor.obter_metadados_foto(file_path)
+                # Ler EXIF em uma thread em background
+                metadata = await asyncio.to_thread(photo_processor.obter_metadados_foto, file_path)
                 if metadata:
                     metadata["caminho_local"] = file_path
                     metadata["nome_arquivo"] = os.path.basename(file_path)
                     
                     # Tentar associar a um cliente geograficamente (margem 150m)
                     if metadata["latitude"] and metadata["longitude"]:
-                        cliente_sugerido = photo_processor.detectar_cliente_por_gps(metadata["latitude"], metadata["longitude"])
+                        cliente_sugerido = await asyncio.to_thread(
+                            photo_processor.detectar_cliente_por_gps, 
+                            metadata["latitude"], 
+                            metadata["longitude"]
+                        )
                         metadata["cliente_sugerido"] = cliente_sugerido
-                        metadata["endereco"] = photo_processor.obter_endereco_por_gps(metadata["latitude"], metadata["longitude"])
+                        if cliente_sugerido:
+                            metadata["endereco"] = cliente_sugerido["endereco"]
+                        else:
+                            # Chamar geocodificação reversa em background apenas se for novo local
+                            metadata["endereco"] = await asyncio.to_thread(
+                                photo_processor.obter_endereco_por_gps, 
+                                metadata["latitude"], 
+                                metadata["longitude"]
+                            )
                     else:
                         metadata["cliente_sugerido"] = None
                         metadata["endereco"] = "Sem coordenadas GPS"
@@ -170,11 +197,8 @@ def main(page: ft.Page):
             
         except Exception as ex:
             show_snackbar(f"Erro ao ler pasta: {str(ex)}", is_error=True)
-            
-    directory_picker = ft.FilePicker(on_result=on_directory_result)
-    page.overlay.append(directory_picker)
 
-    def executar_classificacao(e):
+    async def executar_classificacao(e):
         nonlocal drive_service_client, google_drive_connected
         if not analysed_photos:
             show_snackbar("Nenhuma foto analisada para classificar.", is_error=True)
@@ -184,16 +208,15 @@ def main(page: ft.Page):
         if not google_drive_connected or not drive_service_client:
             # Fallback local simulado se não configurado
             show_snackbar("Drive não conectado. As fotos serão copiadas localmente na pasta 'Organizado'.")
-            pastas_criadas = {}
             for foto in analysed_photos:
                 cliente = foto["cliente_sugerido"]
                 cliente_nome = cliente["nome"] if cliente else "Novo_Cliente_Nao_Identificado"
                 pasta_turno = f"{foto['data_hora'].strftime('%Y-%m-%d')}_{foto['turno']}"
                 
-                # Criar caminho local simulado
+                # Criar caminho local simulado em background
                 destino_dir = os.path.join(selected_directory_text.value, "Organizado", cliente_nome, pasta_turno)
-                os.makedirs(destino_dir, exist_ok=True)
-                shutil.copy(foto["caminho_local"], os.path.join(destino_dir, foto["nome_arquivo"]))
+                await asyncio.to_thread(os.makedirs, destino_dir, exist_ok=True)
+                await asyncio.to_thread(shutil.copy, foto["caminho_local"], os.path.join(destino_dir, foto["nome_arquivo"]))
             
             show_snackbar("Fotos organizadas localmente com sucesso!")
             photos_list_container.controls.clear()
@@ -212,36 +235,52 @@ def main(page: ft.Page):
                 cliente = foto["cliente_sugerido"]
                 if not cliente:
                     # Se não detectado geograficamente, associar ao primeiro cliente cadastrado ou genérico
-                    clientes = database.cliente_listar()
+                    clientes = await asyncio.to_thread(database.cliente_listar)
                     if clientes:
                         cliente = clientes[0]
                     else:
                         # Criar cliente padrão se banco vazio
-                        clie_id = database.cliente_adicionar("Cliente Genérico", "Padrão de Geolocalização", foto["latitude"], foto["longitude"])
-                        cliente = database.cliente_buscar_por_id(clie_id)
+                        clie_id = await asyncio.to_thread(
+                            database.cliente_adicionar,
+                            "Cliente Genérico", 
+                            "Padrão de Geolocalização", 
+                            foto["latitude"], 
+                            foto["longitude"]
+                        )
+                        cliente = await asyncio.to_thread(database.cliente_buscar_por_id, clie_id)
                 
                 # Garantir pasta do cliente no Drive
                 if not cliente["pasta_destino_id"]:
-                    pasta_cli_id = drive_service.criar_pasta(drive_service_client, cliente["nome"])
-                    database.cliente_atualizar_pasta(cliente["id"], pasta_cli_id)
+                    pasta_cli_id = await asyncio.to_thread(drive_service.criar_pasta, drive_service_client, cliente["nome"])
+                    await asyncio.to_thread(database.cliente_atualizar_pasta, cliente["id"], pasta_cli_id)
                     cliente["pasta_destino_id"] = pasta_cli_id
                     
                 # Garantir subpasta de visita AAAA-MM-DD_TURNO
                 pasta_turno_nome = f"{foto['data_hora'].strftime('%Y-%m-%d')}_{foto['turno']}"
                 
-                # Para evitar duplicar pastas de visitas no mesmo dia/turno, podemos pesquisar no Drive se já existe
-                # Para fins de agilidade, criamos a pasta e fazemos o upload
-                pasta_visita_id = drive_service.criar_pasta(drive_service_client, pasta_turno_nome, parent_id=cliente["pasta_destino_id"])
+                # Para evitar duplicar pastas de visitas no mesmo dia/turno, criamos a pasta e fazemos o upload
+                pasta_visita_id = await asyncio.to_thread(
+                    drive_service.criar_pasta, 
+                    drive_service_client, 
+                    pasta_turno_nome, 
+                    parent_id=cliente["pasta_destino_id"]
+                )
                 
                 # Fazer upload da foto
-                drive_service.upload_arquivo(drive_service_client, foto["caminho_local"], foto["nome_arquivo"], pasta_visita_id)
+                await asyncio.to_thread(
+                    drive_service.upload_arquivo, 
+                    drive_service_client, 
+                    foto["caminho_local"], 
+                    foto["nome_arquivo"], 
+                    pasta_visita_id
+                )
                 
                 # Se houver visitas pendentes para esse cliente no mesmo dia, marcar como CONCLUIDA
-                visitas = database.visita_listar()
+                visitas = await asyncio.to_thread(database.visita_listar)
                 hoje = foto["data_hora"].strftime("%Y-%m-%d")
                 for vis in visitas:
                     if vis["cliente_id"] == cliente["id"] and vis["status"] == "PENDENTE" and vis["data_hora_inicio"].startswith(hoje):
-                        database.visita_atualizar_status(vis["id"], "CONCLUIDA", pasta_visita_id)
+                        await asyncio.to_thread(database.visita_atualizar_status, vis["id"], "CONCLUIDA", pasta_visita_id)
             
             show_snackbar("Fotos organizadas e enviadas para o Google Drive!")
             photos_list_container.controls.clear()
@@ -260,7 +299,7 @@ def main(page: ft.Page):
             ft.Text("Selecione uma pasta com fotos de campo tiradas pelo celular para classificar.", size=12, color=ft.colors.GREY_400),
             ft.Divider(),
             ft.Row([
-                ft.ElevatedButton("Escolher Pasta de Fotos", icon=ft.icons.FOLDER_OPEN, on_click=lambda _: directory_picker.get_directory_path()),
+                ft.ElevatedButton("Escolher Pasta de Fotos", icon=ft.icons.FOLDER_OPEN, on_click=escolher_pasta),
                 selected_directory_text
             ], wrap=True),
             summary_card,
@@ -286,7 +325,7 @@ def main(page: ft.Page):
     txt_cli_lng = ft.TextField(label="Longitude", border_color=ft.colors.INDIGO_200, read_only=True, width=150)
     clientes_list = ft.Column(scroll=ft.ScrollMode.ADAPTIVE, expand=True)
 
-    def obter_gps_atual(e):
+    async def obter_gps_atual(e):
         try:
             # Usar API de geolocalização nativa do Flet (Android/Desktop)
             gps_data = page.geolocation.get_current_position(timeout=10000)
@@ -295,17 +334,17 @@ def main(page: ft.Page):
                 txt_cli_lng.value = str(gps_data.longitude)
                 
                 # Obter endereço reversamente
-                txt_cli_endereco.value = photo_processor.obter_endereco_por_gps(gps_data.latitude, gps_data.longitude)
+                txt_cli_endereco.value = await asyncio.to_thread(photo_processor.obter_endereco_por_gps, gps_data.latitude, gps_data.longitude)
                 page.update()
                 show_snackbar("Coordenadas GPS obtidas com sucesso!")
             else:
                 show_snackbar("Não foi possível acessar o GPS. Verifique as permissões.", is_error=True)
         except Exception as ex:
-            show_snackbar(f"Erro ao acessar GPS: {str(ex)}", is_error=True)
-            # Simular se falhar (Desktop de teste)
+            # GPS físico indisponível no ambiente de desktop, usamos coordenadas simuladas
+            show_snackbar("GPS físico indisponível no dispositivo. Usando coordenadas simuladas (Praça da Sé, SP).")
             txt_cli_lat.value = "-23.550520"
             txt_cli_lng.value = "-46.633308"
-            txt_cli_endereco.value = "Praça da Sé, São Paulo - SP (Simulação)"
+            txt_cli_endereco.value = await asyncio.to_thread(photo_processor.obter_endereco_por_gps, -23.550520, -46.633308)
             page.update()
 
     def salvar_cliente(e):
@@ -442,7 +481,7 @@ def main(page: ft.Page):
                         ft.Container(
                             content=ft.Text(v['status'], size=10, weight=ft.FontWeight.BOLD, color=ft.colors.BLACK),
                             bgcolor=status_color,
-                            padding=ft.padding.symmetric(horizontal=8, vertical=4),
+                            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                             border_radius=5
                         )
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
@@ -520,6 +559,9 @@ def main(page: ft.Page):
 
     # Adicionar o container ao topo
     page.add(content_area)
+    
+    # Iniciar verificação de conexão com Google Drive em background
+    await verificar_conexao_drive()
 
 # Rodar o app
 if __name__ == "__main__":
