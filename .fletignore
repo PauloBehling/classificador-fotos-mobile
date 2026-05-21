@@ -1,0 +1,11 @@
+.venv/
+build/
+scratch/
+teste-fotos/
+database.db
+*.pyc
+__pycache__/
+.git/
+.gitignore
+README.md
+*.log
